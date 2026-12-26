@@ -1,4 +1,4 @@
-"""Section 3: overfitting and regularization (L1 / L2, weight decay, dropout)."""
+"""Section 3: overfitting and regularization (early stopping, weight decay, dropout)."""
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -11,7 +11,6 @@ from views.ui import page_header, show, color_of
 
 TASKS = {"regression": "Regression - sine curve (MSE)",
          "classification": "Classification - moons (cross-entropy)"}
-STRENGTHS = [0.0, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0]
 DECAYS = [0.0, 1e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1]
 
 
@@ -30,14 +29,16 @@ def get_data(task, n_train, noise, seed):
 
 
 @st.cache_data(show_spinner=False)
-def train_model(task, n_train, noise, n_hidden, neurons, act, lr, epochs, seed,
-                l1=0.0, l2=0.0, weight_decay=0.0, dropout=0.0):
+def train_model(task, n_train, noise, hidden_sizes, act, lr, epochs, seed,
+                l1=0.0, l2=0.0, weight_decay=0.0, dropout=0.0,
+                early_stopping=False, patience=30):
     Xt, Yt, Xv, Yv, loss, out_act = get_data(task, n_train, noise, seed)
     n_in, n_out = Xt.shape[1], Yt.shape[1]
-    net = NeuralNetwork([n_in] + [neurons] * n_hidden + [n_out], act, out_act, seed)
+    net = NeuralNetwork([n_in] + list(hidden_sizes) + [n_out], act, out_act, seed)
     hist = net.fit(Xt, Yt, loss, lr=lr, epochs=epochs, optimizer="adam",
                    l1=l1, l2=l2, weight_decay=weight_decay, dropout=dropout,
-                   X_val=Xv, Y_val=Yv, seed=seed)
+                   X_val=Xv, Y_val=Yv, early_stopping=early_stopping,
+                   patience=patience, seed=seed)
     return hist, net
 
 
@@ -118,19 +119,81 @@ def fmt_table(df):
     return df.style.format(f)
 
 
+def architecture_fig(layer_sizes, hidden_activation, output_activation, dropout, seed):
+    """Draw the editable layer structure and one illustrative dropout mask."""
+    fig = go.Figure()
+    n_layers = len(layer_sizes)
+    ys = [np.linspace((n - 1) / 2, -(n - 1) / 2, n) for n in layer_sizes]
+
+    # Connections are grouped by transition so even larger networks stay responsive.
+    for layer in range(n_layers - 1):
+        xs, yvals = [], []
+        for y0 in ys[layer]:
+            for y1 in ys[layer + 1]:
+                xs.extend([layer, layer + 1, None])
+                yvals.extend([y0, y1, None])
+        fig.add_trace(go.Scatter(x=xs, y=yvals, mode="lines", hoverinfo="skip",
+                                 showlegend=False,
+                                 line=dict(color="rgba(148,163,184,0.28)", width=0.8)))
+
+    rng = np.random.default_rng(seed)
+    for layer, (count, y) in enumerate(zip(layer_sizes, ys)):
+        if 0 < layer < n_layers - 1 and dropout:
+            n_dropped = min(count, int(round(count * dropout)))
+            dropped = set(rng.choice(count, n_dropped, replace=False).tolist())
+        else:
+            dropped = set()
+        labels = []
+        colors = []
+        symbols = []
+        for i in range(count):
+            off = i in dropped
+            labels.append("dropped in this example" if off else "active in this example")
+            colors.append("#64748B" if off else color_of(layer))
+            symbols.append("x" if off else "circle")
+        if layer == 0:
+            title = "Input"
+        elif layer == n_layers - 1:
+            title = f"Output · {output_activation}"
+        else:
+            title = f"Hidden {layer} · {hidden_activation}"
+        fig.add_trace(go.Scatter(
+            x=[layer] * count, y=y, mode="markers+text",
+            text=["×" if i in dropped else "" for i in range(count)],
+            textposition="middle center", textfont=dict(color="white", size=11),
+            marker=dict(size=22, color=colors, symbol=symbols,
+                        line=dict(color="rgba(255,255,255,0.72)", width=1.2)),
+            customdata=[[title, i + 1, labels[i]] for i in range(count)],
+            hovertemplate="%{customdata[0]}<br>Neuron %{customdata[1]}<br>"
+                          "%{customdata[2]}<extra></extra>", showlegend=False))
+        fig.add_annotation(x=layer, y=(max(y) + 1 if len(y) else 1),
+                           text=f"<b>{title}</b><br>{count} neurons", showarrow=False,
+                           font=dict(size=11))
+
+    fig.update_xaxes(visible=False, range=[-0.5, n_layers - 0.5])
+    fig.update_yaxes(visible=False,
+                     range=[-max(layer_sizes) / 2 - 1, max(layer_sizes) / 2 + 1.8])
+    fig.update_layout(height=max(390, min(850, max(layer_sizes) * 24)),
+                      margin=dict(l=12, r=12, t=18, b=12),
+                      showlegend=False)
+    return fig
+
+
 # ----------------------------------------------------------------------
 def render(cfg=None):
     page_header("🛡️", "Regularization",
-                "Stop the network from memorising noise: L1, L2, weight decay and dropout.")
+                "Reduce overfitting with early stopping, weight decay and dropout.")
     st.markdown(
-        "A **big network** trained on **few, noisy examples** starts to memorise "
-        "the noise: the training error keeps falling while the validation error "
-        "goes up again. That is **overfitting**. Regularization fights it:\n"
-        "- **L2**: adds $\\frac{\\lambda}{2m}\\sum W^2$ to the cost - keeps all weights small\n"
-        "- **L1**: adds $\\frac{\\lambda}{m}\\sum |W|$ - pushes many weights to exactly 0\n"
-        "- **Weight decay**: after every step $W \\leftarrow W - \\alpha\\,wd\\,W$\n"
-        "- **Dropout**: during training every hidden neuron is switched off with "
-        "probability $p$, so the network cannot rely on single neurons")
+        "A **big network** trained on **few, noisy examples** can memorize the "
+        "training data: training loss keeps falling while validation loss rises. "
+        "That is **overfitting**. Try these methods:\n"
+        "- **Early stopping**: stop when validation loss stops improving and restore the best weights.\n"
+        "- **Weight decay**: gently shrinks weights after each training step.\n"
+        "- **Dropout**: randomly switches off hidden neurons during training so "
+        "the network cannot rely on only a few neurons.")
+
+    if "reg_hidden_sizes" not in st.session_state:
+        st.session_state.reg_hidden_sizes = [16, 16]
 
     with st.sidebar:
         st.subheader("Problem")
@@ -138,154 +201,144 @@ def render(cfg=None):
         n_train = st.slider("Training examples (few = overfits)", 10, 150, 20, 5, key="reg_n")
         noise = st.slider("Noise", 0.0, 0.6, 0.3 if task == "regression" else 0.25,
                           0.05, key="reg_noise")
-        st.subheader("Model (big on purpose)")
-        n_hidden = st.slider("Hidden layers", 2, 4, 2, key="reg_layers")
-        neurons = st.select_slider("Neurons per hidden layer", [8, 16, 32, 64, 128],
-                                   value=64, key="reg_neurons")
+        st.subheader("Model settings")
         act = st.selectbox("Hidden activation", HIDDEN_ACTIVATIONS,
                            index=HIDDEN_ACTIVATIONS.index("tanh"), key="reg_act")
-        epochs = st.slider("Epochs", 200, 4000, 2000, 100, key="reg_epochs")
+        epochs = st.slider("Maximum epochs", 200, 4000, 2000, 100, key="reg_epochs")
         lr = st.select_slider("Learning rate (Adam)", [0.001, 0.003, 0.01, 0.03],
                               value=0.01, key="reg_lr")
         seed = int(st.number_input("Random seed", 0, 9999, 0, key="reg_seed"))
 
-    base = dict(task=task, n_train=n_train, noise=noise, n_hidden=n_hidden,
-                neurons=neurons, act=act, lr=lr, epochs=epochs, seed=seed)
+    st.subheader("Network architecture")
+    st.caption("Adjust each hidden layer. The diagram updates when you add or remove neurons.")
+    layer_actions = st.columns([1, 1, 4])
+    if layer_actions[0].button("+ Add layer", disabled=len(st.session_state.reg_hidden_sizes) >= 4,
+                               key="reg_add_layer"):
+        st.session_state.reg_hidden_sizes.append(16)
+    if layer_actions[1].button("− Remove layer", disabled=len(st.session_state.reg_hidden_sizes) <= 2,
+                               key="reg_remove_layer"):
+        st.session_state.reg_hidden_sizes.pop()
 
-    # ---------------- regularization controls ----------------
+    for i, count in enumerate(list(st.session_state.reg_hidden_sizes)):
+        cols = st.columns([5, 1, 1])
+        cols[0].write(f"Hidden layer {i + 1}: **{count} neurons**")
+        if cols[1].button("−", key=f"reg_neuron_minus_{i}",
+                          disabled=count <= 1, help="Remove one neuron from this layer"):
+            st.session_state.reg_hidden_sizes[i] -= 1
+        if cols[2].button("+", key=f"reg_neuron_plus_{i}",
+                          disabled=count >= 32, help="Add one neuron to this layer"):
+            st.session_state.reg_hidden_sizes[i] += 1
+
+    hidden_sizes = list(st.session_state.reg_hidden_sizes)
+    base = dict(task=task, n_train=n_train, noise=noise, hidden_sizes=hidden_sizes,
+                act=act, lr=lr, epochs=epochs, seed=seed)
+
     st.subheader("Your regularization")
-    c1, c2, c3, c4 = st.columns(4)
-    penalty = c1.radio("Penalty", ["L2", "L1", "none"], key="reg_pen")
-    lam = c2.select_slider("Strength λ", STRENGTHS[1:], value=1.0, key="reg_lam",
-                           disabled=penalty == "none")
+    c1, c2, c3 = st.columns(3)
+    early = c1.checkbox("Early stopping", value=True, key="reg_early")
+    patience = c2.slider("Patience (epochs)", 5, 100, 20, 5,
+                         disabled=not early, key="reg_patience")
     drop = c3.slider("Dropout rate p", 0.0, 0.7, 0.0, 0.05, key="reg_drop")
-    wd = c4.select_slider("Weight decay", DECAYS, value=0.0, key="reg_wd",
+    wd = st.select_slider("Weight decay", DECAYS, value=0.0, key="reg_wd",
                           format_func=lambda v: "0" if v == 0 else f"{v:g}")
-    l1 = lam if penalty == "L1" else 0.0
-    l2 = lam if penalty == "L2" else 0.0
+    reg_cols = st.columns(2)
+    l1 = reg_cols[0].select_slider("L1 strength λ", [0.0, 0.001, 0.01, 0.1, 0.3, 1.0],
+                                   value=0.0, key="reg_l1")
+    l2 = reg_cols[1].select_slider("L2 strength λ", [0.0, 0.001, 0.01, 0.1, 0.3, 1.0],
+                                   value=0.0, key="reg_l2")
+
+    n_in = 1 if task == "regression" else 2
+    n_out = 1 if task == "regression" else 2
+    st.plotly_chart(architecture_fig([n_in] + hidden_sizes + [n_out], act,
+                                     "linear" if task == "regression" else "softmax",
+                                     drop, seed), use_container_width=True,
+                    config={"displayModeBar": False})
+    if drop:
+        st.caption("× marks an example dropout mask for the selected rate. Training samples a new mask each batch.")
 
     parts = []
-    if penalty != "none":
-        parts.append(f"{penalty} λ={lam:g}")
+    if early:
+        parts.append(f"early stopping (patience {patience})")
     if drop:
         parts.append(f"dropout {drop:g}")
     if wd:
-        parts.append(f"wd {wd:g}")
+        parts.append(f"weight decay {wd:g}")
+    if l1:
+        parts.append(f"L1 {l1:g}")
+    if l2:
+        parts.append(f"L2 {l2:g}")
     reg_label = " + ".join(parts) if parts else "no regularization"
 
     with st.spinner("Training..."):
         h0, net0 = train_model(**base)
-        h1, net1 = train_model(**base, l1=l1, l2=l2, weight_decay=wd, dropout=drop)
+        h1, net1 = train_model(**base, l1=l1, l2=l2, weight_decay=wd, dropout=drop,
+                               early_stopping=early, patience=patience)
 
     tab1, tab2, tab3 = st.tabs(["1. Overfitting vs your model",
-                                "2. Choosing the strength λ",
-                                "3. Compare L1 / L2 / dropout / weight decay"])
+                                "2. Early stopping", "3. Compare methods"])
 
-    # ------------------------------------------------------------------
     with tab1:
         v0 = np.asarray(h0["val_loss"])
-        b0 = int(np.argmin(v0))
+        b0 = int(np.nanargmin(v0))
         st.info(f"Without regularization the validation loss is lowest at epoch "
-                f"**{b0}** ({v0[b0]:.4f}) and then rises to **{v0[-1]:.4f}**, while the "
-                f"training loss keeps falling to **{h0['train_loss'][-1]:.4f}** "
-                "→ overfitting.")
+                f"**{b0}** ({v0[b0]:.4f}) and ends at **{v0[-1]:.4f}**. "
+                f"Training loss ends at **{h0['train_loss'][-1]:.4f}**.")
         p1, p2 = st.columns(2)
         with p1:
-            show(curves_fig({"no regularization": h0}), title="Unregularized (overfitting)")
-            show(fit_fig(net0, task, n_train, noise, seed), title="Unregularized model")
+            show(curves_fig({"no regularization": h0}), title="Unregularized model")
+            show(fit_fig(net0, task, n_train, noise, seed), title="Unregularized fit")
         with p2:
             show(curves_fig({reg_label: h1}), title=f"Your model: {reg_label}")
             show(fit_fig(net1, task, n_train, noise, seed), title=f"Your model: {reg_label}")
         st.dataframe(fmt_table(pd.DataFrame([summary_row("no regularization", h0),
                                              summary_row(reg_label, h1)])),
                      hide_index=True)
-        st.caption("Dashed = training, solid = validation, dot = best validation epoch. "
-                   "The curves show the data loss only (no penalty) so both models "
-                   "are compared fairly.")
+        st.caption("Dashed = training loss; solid = validation loss; dot = best validation epoch. "
+                   "Loss curves show data loss without a penalty.")
 
-    # ------------------------------------------------------------------
     with tab2:
-        kind = penalty if penalty != "none" else "L2"
-        st.markdown(f"Train the same network with different **{kind}** strengths and "
-                    "keep the λ with the **lowest validation loss**. Too small λ → "
-                    "still overfits; too large λ → underfits (both errors high).")
-        rows, curves = [], {}
-        bar = st.progress(0.0, text="Training one model per λ...")
-        for i, s in enumerate(STRENGTHS):
-            h, _ = train_model(**base, l1=s if kind == "L1" else 0.0,
-                               l2=s if kind == "L2" else 0.0)
-            rows.append({"λ": s, "train loss": h["train_loss"][-1],
-                         "validation loss": h["val_loss"][-1]})
-            if s in (0.0, 0.1, 1.0, 10.0):
-                curves[f"λ={s:g}"] = h
-            bar.progress((i + 1) / len(STRENGTHS))
-        bar.empty()
-        df = pd.DataFrame(rows)
-        best = df.loc[df["validation loss"].idxmin()]
+        st.markdown("Early stopping monitors validation loss and restores the weights "
+                    "from its best epoch once the loss has not improved for the chosen patience.")
+        h_es, net_es = train_model(**base, early_stopping=True, patience=patience)
+        show(curves_fig({"no early stopping": h0, "early stopping": h_es}),
+             title="Effect of early stopping")
+        c1, c2 = st.columns(2)
+        c1.metric("Best epoch", h_es["best_epoch"])
+        c2.metric("Stopped at epoch", h_es["stopped_epoch"] or epochs)
+        show(fit_fig(net_es, task, n_train, noise, seed), title="Fit using best epoch weights")
 
-        p1, p2 = st.columns(2)
-        with p1:
-            labels = [f"{s:g}" for s in df["λ"]]
-            fig = go.Figure()
-            fig.add_trace(go.Scatter(x=labels, y=df["train loss"], mode="lines+markers", name="train",
-                                     line=dict(dash="dash", width=2, color=color_of(1)),
-                                     marker=dict(size=8)))
-            fig.add_trace(go.Scatter(x=labels, y=df["validation loss"], mode="lines+markers",
-                                     name="validation", line=dict(width=3.5, color=color_of(0)),
-                                     marker=dict(size=9)))
-            fig.add_trace(go.Scatter(x=[f"{best['λ']:g}"], y=[best["validation loss"]],
-                                     mode="markers", name=f"best λ = {best['λ']:g}",
-                                     marker=dict(symbol="star", size=20, color=color_of(3),
-                                                 line=dict(color="white", width=1.5))))
-            fig.update_xaxes(title=f"{kind} strength λ", type="category")
-            fig.update_yaxes(title="final loss", type="log")
-            show(fig, title="Final loss vs λ")
-        with p2:
-            show(curves_fig(curves, val_only=True), title="Validation curves for some λ")
-        st.success(f"Best {kind} strength: **λ = {best['λ']:g}** "
-                   f"(validation loss {best['validation loss']:.4f}).")
-        st.dataframe(df.style.format({"λ": "{:g}", "train loss": "{:.4f}",
-                                      "validation loss": "{:.4f}"}),
-                     hide_index=True)
-
-    # ------------------------------------------------------------------
     with tab3:
-        st.markdown("Each method on its own, using the values chosen above "
-                    "(λ, dropout rate and weight decay; a default is used if yours is 0).")
-        lam_ = lam if penalty != "none" else 1.0
-        drop_ = drop or 0.3
-        wd_ = wd or 1e-2
+        st.markdown("Compare each method using the same network and data split.")
         configs = {
             "none": {},
-            f"L2 λ={lam_:g}": {"l2": lam_},
-            f"L1 λ={lam_:g}": {"l1": lam_},
-            f"dropout p={drop_:g}": {"dropout": drop_},
-            f"weight decay {wd_:g}": {"weight_decay": wd_},
+            "early stopping": {"early_stopping": True, "patience": patience},
+            "dropout": {"dropout": drop or 0.3},
+            "weight decay": {"weight_decay": wd or 1e-2},
+            "L1": {"l1": l1 or 0.1},
+            "L2": {"l2": l2 or 0.1},
+            "your combination": {"early_stopping": early, "patience": patience,
+                                 "dropout": drop, "weight_decay": wd, "l1": l1, "l2": l2},
         }
         runs, nets = {}, {}
-        with st.spinner("Training 5 models..."):
-            for k, extra in configs.items():
-                runs[k], nets[k] = train_model(**base, **extra)
+        with st.spinner("Training comparison models..."):
+            for label, extra in configs.items():
+                runs[label], nets[label] = train_model(**base, **extra)
         p1, p2 = st.columns(2)
         with p1:
-            show(curves_fig(runs, val_only=True), title="Validation loss of every method")
+            show(curves_fig(runs, val_only=True), title="Validation loss by method")
         with p2:
             fig = go.Figure()
-            for i, k in enumerate(configs):
-                w = np.concatenate([W.ravel() for W in nets[k].W])
+            for i, label in enumerate(configs):
+                w = np.concatenate([W.ravel() for W in nets[label].W])
                 counts, edges = np.histogram(w, bins=60, range=(-1.5, 1.5))
                 centers = (edges[:-1] + edges[1:]) / 2
                 fig.add_trace(go.Scatter(x=centers, y=np.where(counts > 0, counts, np.nan),
-                                         mode="lines", name=k, line=dict(width=2.5, color=color_of(i),
-                                                                         shape="hvh")))
+                                         mode="lines", name=label,
+                                         line=dict(width=2.5, color=color_of(i), shape="hvh")))
             fig.update_xaxes(title="weight value")
             fig.update_yaxes(title="count", type="log")
-            show(fig, title="Weight distribution (L1 → many weights ≈ 0)")
-        table = pd.DataFrame([summary_row(k, h) for k, h in runs.items()])
-        table["weights ≈ 0 (|w|<1e-3)"] = [
-            float(np.mean(np.abs(np.concatenate([W.ravel() for W in nets[k].W])) < 1e-3))
-            for k in configs]
-        st.dataframe(fmt_table(table).format({"weights ≈ 0 (|w|<1e-3)": "{:.1%}"}),
-                     hide_index=True)
-        best_k = table.loc[table["final val loss"].idxmin(), "model"]
-        st.caption(f"Lowest final validation loss: **{best_k}**.")
+            show(fig, title="Weight distributions")
+        table = pd.DataFrame([summary_row(label, h) for label, h in runs.items()])
+        st.dataframe(fmt_table(table), hide_index=True)
+        best_label = table.loc[table["final val loss"].idxmin(), "model"]
+        st.caption(f"Lowest final validation loss: **{best_label}**.")
